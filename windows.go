@@ -19,16 +19,20 @@ import (
 	"unsafe"
 )
 
+const defaultBufSize = 4096
+
 // Watcher watches a set of files, delivering events to a channel.
 type Watcher struct {
-	Events   chan Event
-	Errors   chan error
-	isClosed bool           // Set to true when Close() is first called
-	mu       sync.Mutex     // Map access
-	port     syscall.Handle // Handle to completion port
-	watches  watchMap       // Map of watches (key: i-number)
-	input    chan *input    // Inputs to the reader are sent on this channel
-	quit     chan chan<- error
+	Events    chan Event
+	Errors    chan error
+	isClosed  bool           // Set to true when Close() is first called
+	mu        sync.Mutex     // Map access
+	port      syscall.Handle // Handle to completion port
+	watches   watchMap       // Map of watches (key: i-number)
+	input     chan *input    // Inputs to the reader are sent on this channel
+	quit      chan chan<- error
+	recursive bool
+	bufSize   int
 }
 
 // NewWatcher establishes a new watcher with the underlying OS and begins waiting for events.
@@ -38,15 +42,34 @@ func NewWatcher() (*Watcher, error) {
 		return nil, os.NewSyscallError("CreateIoCompletionPort", e)
 	}
 	w := &Watcher{
-		port:    port,
-		watches: make(watchMap),
-		input:   make(chan *input, 1),
-		Events:  make(chan Event, 50),
-		Errors:  make(chan error),
-		quit:    make(chan chan<- error, 1),
+		port:      port,
+		watches:   make(watchMap),
+		input:     make(chan *input, 1),
+		Events:    make(chan Event, 50),
+		Errors:    make(chan error),
+		quit:      make(chan chan<- error, 1),
+		recursive: false,
+		bufSize:   defaultBufSize,
 	}
 	go w.readEvents()
 	return w, nil
+}
+
+func (w *Watcher) SetBufferSize(bufSize int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.bufSize = bufSize
+}
+
+// Recursively watches directories if this file system supports that.
+// Must be called before Add/Remove.
+// Returns an error on failure.
+func (w *Watcher) SetRecursive() error {
+	if len(w.watches) > 0 {
+		return fmt.Errorf("Cannot call SetRecursive after watches are set")
+	}
+	w.recursive = true
+	return nil
 }
 
 // Close removes all watches and closes the events channel.
@@ -70,10 +93,33 @@ func (w *Watcher) Add(name string) error {
 	if w.isClosed {
 		return errors.New("watcher already closed")
 	}
+
+	// When reporting file notifications, FILE_ACTION_MODIFIED includes changes to file attributes;
+	// so attribute handling is broken for Windows (op.Chmod will NEVER get used in practice).
+	//
+	// To prevent events for attribute changes erroneously showing up as file modifications,
+	// FILE_NOTIFY_CHANGE_ATTRIBUTES (sysFSATTRIB) is excluded from the notify filter.
+	//
+	// This means attribute changes will NOT be detected on Windows, as this has been deemed
+	// better than misreporting them as file modifications.
+	//
+	// For most purposes, especially since there is no execute bit in Windows/NTFS, these events
+	// are uninteresting, but it appears some security/AV/backup software can trigger excessive
+	// attribute changes resulting in lots of events for otherwise unchanged files.
+	//
+	// To accurately get Chmod events, a substantial refactor would be needed to set up two
+	// underlying watchers - one with a FILE_NOTIFY_CHANGE_ATTRIBUTES filter and another with
+	// the remaining filters, so that attribute changes can be reliably detected.
+	//
+	// See also:
+	// 	* ReadDirectoryChangesW flags: https://docs.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-readdirectorychangesw
+	// 	* FILE_NOTIFY_INFORMATION: https://docs.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-file_notify_information
+	flags := sysFSCREATE | sysFSDELETE | sysFSDELETESELF | sysFSMODIFY | sysFSMOVEDFROM | sysFSMOVEDTO | sysFSMOVESELF
+
 	in := &input{
 		op:    opAddWatch,
 		path:  filepath.Clean(name),
-		flags: sysFSALLEVENTS,
+		flags: uint32(flags),
 		reply: make(chan error),
 	}
 	w.input <- in
@@ -185,7 +231,7 @@ type watch struct {
 	mask   uint64            // Directory itself is being watched with these notify flags
 	names  map[string]uint64 // Map of names being watched and their notify flags
 	rename string            // Remembers the old name while renaming a file
-	buf    [4096]byte
+	buf    []byte            // An array to pass to the windows API. Must only be allocated once.
 }
 
 type indexMap map[uint64]*watch
@@ -268,6 +314,7 @@ func (w *Watcher) addWatch(pathname string, flags uint64) error {
 	}
 	w.mu.Lock()
 	watchEntry := w.watches.get(ino)
+	bufSize := w.bufSize
 	w.mu.Unlock()
 	if watchEntry == nil {
 		if _, e := syscall.CreateIoCompletionPort(ino.handle, w.port, 0, 0); e != nil {
@@ -278,6 +325,7 @@ func (w *Watcher) addWatch(pathname string, flags uint64) error {
 			ino:   ino,
 			path:  dir,
 			names: make(map[string]uint64),
+			buf:   make([]byte, bufSize),
 		}
 		w.mu.Lock()
 		w.watches.set(ino, watchEntry)
@@ -364,8 +412,11 @@ func (w *Watcher) startRead(watch *watch) error {
 		w.mu.Unlock()
 		return nil
 	}
-	e := syscall.ReadDirectoryChanges(watch.ino.handle, &watch.buf[0],
-		uint32(unsafe.Sizeof(watch.buf)), false, mask, nil, &watch.ov, 0)
+
+	hdr := (*reflect.SliceHeader)(unsafe.Pointer(&watch.buf))
+
+	e := syscall.ReadDirectoryChanges(watch.ino.handle, (*byte)(unsafe.Pointer(hdr.Data)),
+		uint32(hdr.Len), w.recursive, mask, nil, &watch.ov, 0)
 	if e != nil {
 		err := os.NewSyscallError("ReadDirectoryChanges", e)
 		if e == syscall.ERROR_ACCESS_DENIED && watch.mask&provisional == 0 {
